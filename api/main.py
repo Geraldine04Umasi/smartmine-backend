@@ -10,7 +10,8 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from simulator import TICK_SECONDS, SimState, interrupt_truck, simulation_loop_all
+from simulator import TICK_SECONDS, SimState, interrupt_truck, reroute_if_affected, simulation_loop_all
+from simulator import _push_aviso as push_aviso
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -116,6 +117,7 @@ async def broadcast_loop():
                 "shovels": state.shovels,
                 "metricas": state.metricas,
                 "graph": state.graph,
+                "avisos": state.avisos,
             }
             dead = []
             for ws in list(clients):
@@ -207,12 +209,22 @@ def toggle_road(body: dict, session: str = "default"):
     state = get_session(session)
     a, b = body["from"], body["to"]
     found = False
+    now_blocked = False
     for e in state.graph["aristas"]:
         if (e["from"] == a and e["to"] == b) or (e["from"] == b and e["to"] == a):
             e["bloqueado"] = not e["bloqueado"]
+            now_blocked = e["bloqueado"]
             found = True
     if not found:
         raise HTTPException(status_code=404, detail=f"edge {a}-{b} not found")
+
+    if now_blocked:
+        push_aviso(state, f"Ruta {a} → {b} bloqueada.", tipo="bloqueo")
+        for t in state.trucks:
+            reroute_if_affected(t, state)
+    else:
+        push_aviso(state, f"Ruta {a} → {b} reabierta.", tipo="bloqueo")
+
     return {"ok": True}
 
 
@@ -226,6 +238,7 @@ def toggle_shovel(shovel_id: str, session: str = "default"):
     pala["enabled"] = not pala.get("enabled", True)
 
     if not pala["enabled"]:
+        push_aviso(state, f"Pala {shovel_id} deshabilitada.", tipo="pala")
         for t in state.trucks:
             # los camiones que ya cargaron y van de vuelta al vertedero
             # (fase "vuelta") terminan su viaje con normalidad; solo se
@@ -233,6 +246,8 @@ def toggle_shovel(shovel_id: str, session: str = "default"):
             if t.get("pala_asignada") == shovel_id and t.get("_fase") != "vuelta":
                 interrupt_truck(t, state)
         pala["cola_actual"] = []
+    else:
+        push_aviso(state, f"Pala {shovel_id} habilitada de nuevo.", tipo="pala")
 
     return {"ok": True, "enabled": pala["enabled"]}
 
@@ -279,6 +294,7 @@ def remove_truck(truck_id: str, session: str = "default"):
     for s in state.shovels:
         if truck_id in s["cola_actual"]:
             s["cola_actual"].remove(truck_id)
+    push_aviso(state, f"Camión {truck_id} sufrió una avería mecánica y salió de servicio.", tipo="averia")
     return {"ok": True}
 
 

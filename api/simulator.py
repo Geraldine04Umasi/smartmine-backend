@@ -28,12 +28,19 @@ class SimState:
         self.tiempos_ciclo = []
         self.sim_clock_sec = 0.0
         self.running = False
+        # Minutos acumulados que la IA estima haber ahorrado al elegir, para
+        # cada camión, la pala con menor tiempo de ciclo predicho en vez de
+        # la siguiente mejor alternativa disponible en ese momento.
+        self.tiempo_ahorrado_min = 0.0
         # Payload original usado para reconstruir esta sesión en /sim/reset
         # (None para la sesión "default", que se recarga desde los JSON de data/)
         self.source_payload = source_payload
         # (from, to) -> truck_id que actualmente recorre esa arista dirigida,
         # para que dos camiones no viajen en la misma dirección de la misma ruta a la vez.
         self.edge_locks = {}
+        # Registro de eventos legibles para el panel de "Avisos" del frontend
+        # (por qué se asignó un camión a una pala, recálculos de ruta, etc.).
+        self.avisos = []
 
     def node(self, node_id):
         return next(n for n in self.graph["nodos"] if n["id"] == node_id)
@@ -61,7 +68,48 @@ class SimState:
             "ciclos_completados": self.ciclos_completados,
             "tiempo_ciclo_promedio": round(ciclo_prom, 2),
             "camiones_activos": sum(1 for t in self.trucks if t["estado"] != "idle"),
+            "tiempo_ahorrado_min": round(self.tiempo_ahorrado_min, 1),
         }
+
+
+def _explicar_asignacion(state, truck, pala_id, features_por_par, predictions):
+    """Arma un mensaje legible de por qué se envió `truck` a `pala_id`,
+    comparándolo contra la siguiente mejor alternativa disponible.
+    Retorna (texto, minutos_ahorrados) o None si faltan datos."""
+    propia = features_por_par.get((truck["id"], pala_id))
+    propio_ciclo = predictions.get((truck["id"], pala_id))
+    if propia is None or propio_ciclo is None:
+        return None
+
+    alternativas = [
+        predictions[(truck["id"], sid)]
+        for (tid, sid) in predictions
+        if tid == truck["id"] and sid != pala_id
+    ]
+
+    razones = []
+    ahorro_min = 0.0
+    if alternativas:
+        mejor_alt = min(alternativas)
+        diff_min = round((mejor_alt - propio_ciclo) / 60, 1)
+        if diff_min > 0:
+            ahorro_min = diff_min
+            razones.append(f"reduce el ciclo estimado en {diff_min} min frente a la siguiente mejor opción")
+        else:
+            razones.append(f"tiempo de ciclo estimado: {round(propio_ciclo / 60, 1)} min")
+    else:
+        razones.append(f"tiempo de ciclo estimado: {round(propio_ciclo / 60, 1)} min")
+
+    cola = propia["cola_pala_actual"]
+    if cola == 0:
+        razones.append("la pala tiene disponibilidad inmediata (sin cola)")
+    else:
+        razones.append(f"la pala tiene {cola} camión(es) en cola")
+
+    razones.append(f"la distancia a recorrer es {round(propia['distancia_km'], 2)} km")
+
+    texto = f"Camión {truck['id']} enviado a la pala {pala_id} porque " + "; ".join(razones) + "."
+    return texto, ahorro_min
 
 
 def assign_idle_trucks(state):
@@ -75,6 +123,7 @@ def assign_idle_trucks(state):
 
     hora_dia = time.localtime().tm_hour
     predictions = {}
+    features_por_par = {}
     for t in idle_trucks:
         for s in shovels_disponibles:
             ruta = find_route(state.graph, t["nodo_actual"], s["nodo"])
@@ -84,6 +133,7 @@ def assign_idle_trucks(state):
                 "hora_dia": hora_dia,
                 "cola_pala_actual": len(s["cola_actual"]),
             }
+            features_por_par[(t["id"], s["id"])] = features
             predictions[(t["id"], s["id"])] = predict_cycle_time(t["id"], s["id"], features)
 
     asignaciones = assign_trucks(idle_trucks, shovels_disponibles, predictions)
@@ -104,11 +154,26 @@ def assign_idle_trucks(state):
         t["_espera_inicio"] = state.sim_clock_sec
         pala["cola_actual"].append(t["id"])
 
+        explicacion = _explicar_asignacion(state, t, pala_id, features_por_par, predictions)
+        if explicacion:
+            texto, ahorro_min = explicacion
+            state.tiempo_ahorrado_min += ahorro_min
+            _push_aviso(state, texto, tipo="asignacion")
+
 
 def _push_historial(lista, valor):
     lista.append(valor)
     if len(lista) > HISTORIAL_MAX:
         del lista[0]
+
+
+AVISOS_MAX = 30
+
+
+def _push_aviso(state, texto, tipo="info"):
+    state.avisos.append({"ts": round(state.sim_clock_sec, 1), "texto": texto, "tipo": tipo})
+    if len(state.avisos) > AVISOS_MAX:
+        del state.avisos[0]
 
 
 def _locate_segment(path, progreso_km, state):
@@ -163,6 +228,50 @@ def interrupt_truck(truck, state):
     truck["path"] = []
     truck["progreso_km"] = 0.0
     truck["_fase"] = None
+
+
+def reroute_if_affected(truck, state):
+    """Si el tramo restante de la ruta planificada de `truck` usa una arista
+    que acaba de quedar bloqueada, recalcula la ruta en tiempo real desde el
+    próximo nodo (el camión termina de cruzar la arista en la que ya está,
+    si la estaba cruzando, y desde ahí sigue por el desvío)."""
+    if truck["estado"] != "hauling":
+        return
+    path = truck.get("path") or []
+    if len(path) < 2:
+        return
+
+    idx, _, _ = _locate_segment(path, truck.get("progreso_km", 0.0), state)
+    if idx is None:
+        return
+
+    restante = path[idx + 1 :]
+    if len(restante) < 2:
+        return  # ya casi llega a este tramo, no queda nada que replanificar
+
+    bloqueada = any(
+        e["bloqueado"]
+        for a, b in zip(restante, restante[1:])
+        for e in state.graph["aristas"]
+        if e["from"] == a and e["to"] == b
+    )
+    if not bloqueada:
+        return
+
+    destino = path[-1]
+    siguiente_nodo = path[idx + 1]
+    try:
+        nueva_ruta = find_route(state.graph, siguiente_nodo, destino)
+    except Exception:
+        _push_aviso(
+            state,
+            f"Camión {truck['id']}: la ruta se bloqueó y no hay desvío disponible; continúa esperando.",
+            tipo="alerta",
+        )
+        return
+
+    truck["path"] = path[: idx + 2] + nueva_ruta["path"][1:]
+    _push_aviso(state, f"Camión {truck['id']} recalculó su ruta en tiempo real por un camino bloqueado.", tipo="reroute")
 
 
 def advance_truck(truck, state, dt_seconds):
