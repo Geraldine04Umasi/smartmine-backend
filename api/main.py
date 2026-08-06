@@ -7,10 +7,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from simulator import SimState, interrupt_truck, simulation_loop_all
+from simulator import TICK_SECONDS, SimState, interrupt_truck, simulation_loop_all
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -98,9 +98,54 @@ def get_session(session: str) -> SimState:
     return state
 
 
+# Sockets suscritos a cada sesión, independientes del objeto SimState en sí
+# (que puede reemplazarse por completo en /sim/reset o /custom/create).
+ws_clients: dict[str, set[WebSocket]] = {}
+
+
+async def broadcast_loop():
+    while True:
+        for session_name, clients in list(ws_clients.items()):
+            if not clients:
+                continue
+            state = sessions.get(session_name)
+            if state is None:
+                continue
+            payload = {
+                "trucks": state.trucks,
+                "shovels": state.shovels,
+                "metricas": state.metricas,
+                "graph": state.graph,
+            }
+            dead = []
+            for ws in list(clients):
+                try:
+                    await ws.send_json(payload)
+                except Exception:
+                    dead.append(ws)
+            for ws in dead:
+                clients.discard(ws)
+        await asyncio.sleep(TICK_SECONDS)
+
+
+@app.websocket("/ws")
+async def ws_session(websocket: WebSocket, session: str = "default"):
+    await websocket.accept()
+    ws_clients.setdefault(session, set()).add(websocket)
+    try:
+        while True:
+            # el cliente no envía nada; solo usamos receive para detectar el cierre
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        ws_clients.get(session, set()).discard(websocket)
+
+
 @app.on_event("startup")
 async def startup():
     asyncio.create_task(simulation_loop_all(sessions))
+    asyncio.create_task(broadcast_loop())
 
 
 @app.get("/state")

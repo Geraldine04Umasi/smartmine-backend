@@ -175,38 +175,73 @@ def advance_truck(truck, state, dt_seconds):
             _arrive(truck, state)
             return
 
-        # Con velocidades altas (5x/20x) un solo tick puede cruzar más de una
-        # arista, así que avanzamos arista por arista, verificando/tomando el
-        # candado de cada una en el camino (no solo el de la primera).
+        # Con velocidades altas (5x/20x/etc.) un solo tick puede cruzar más de
+        # una arista, así que avanzamos arista por arista, verificando/tomando
+        # el candado de cada una en el camino (no solo el de la primera).
+        #
+        # EPS existe porque, en punto flotante, progreso puede terminar a una
+        # distancia sub-ULP del límite de la arista (p.ej. 0.49999999999999994
+        # en vez de 0.5). Cuando eso pasa, "idx" se avanza EXPLÍCITAMENTE
+        # (idx += 1) en vez de volver a ubicar el segmento con
+        # _locate_segment(path, progreso, ...): como esa función usa ">=", con
+        # progreso apoyado justo en el límite siempre re-encuentra el MISMO
+        # segmento anterior — un bucle sin salida, atrapado en un residuo de
+        # ~1e-16, que nunca termina y cuelga el event loop sin excepción.
+        # El límite de iteraciones del for es la red de seguridad final: un
+        # camión no puede cruzar más aristas que las que tiene su path.
+        EPS = 1e-9
         remaining_km = TRUCK_SPEED_KMH * (dt_sim / 3600)
         progreso = truck.get("progreso_km", 0.0)
+        idx, acumulado, tramo_km = _locate_segment(path, progreso, state)
 
-        while remaining_km > 1e-9:
-            idx, acumulado, tramo_km = _locate_segment(path, progreso, state)
+        def _avanzar_segmento():
+            nonlocal idx, acumulado, tramo_km
+            idx += 1
+            if idx > len(path) - 2:
+                idx = None
+            else:
+                acumulado = progreso
+                tramo_km = state.edge_distance(path[idx], path[idx + 1])
+
+        for _ in range(len(path) + 2):
             if idx is None:
                 state.release_lock(truck["id"])
                 truck["progreso_km"] = progreso
                 _arrive(truck, state)
                 return
 
+            if remaining_km <= EPS:
+                break
+
             edge = (path[idx], path[idx + 1])
+            espacio_en_arista = (acumulado + tramo_km) - progreso
+
+            if espacio_en_arista <= EPS:
+                # ya está en el límite de esta arista (residuo de punto
+                # flotante): saltar al siguiente segmento sin gastar
+                # presupuesto de este tick.
+                if state.edge_locks.get(edge) == truck["id"]:
+                    del state.edge_locks[edge]
+                progreso = acumulado + tramo_km
+                _avanzar_segmento()
+                continue
+
             owner = state.edge_locks.get(edge)
             if owner is not None and owner != truck["id"]:
                 # otro camión ya recorre esta arista en la misma dirección: esperar aquí
                 break
             state.edge_locks[edge] = truck["id"]
 
-            espacio_en_arista = (acumulado + tramo_km) - progreso
             avance = min(remaining_km, espacio_en_arista)
             progreso += avance
             remaining_km -= avance
 
-            if avance >= espacio_en_arista - 1e-9:
-                # cruzó por completo esta arista: soltarla y seguir con la próxima
+            if avance >= espacio_en_arista - EPS:
+                # cruzó por completo esta arista: soltarla y pasar a la próxima
                 del state.edge_locks[edge]
+                _avanzar_segmento()
 
         truck["progreso_km"] = progreso
-        idx, acumulado, tramo_km = _locate_segment(path, progreso, state)
         if idx is None:
             state.release_lock(truck["id"])
             _arrive(truck, state)
