@@ -17,7 +17,7 @@ HISTORIAL_MAX = 200
 
 
 class SimState:
-    def __init__(self, trucks, shovels, graph):
+    def __init__(self, trucks, shovels, graph, source_payload=None):
         self.trucks = trucks
         self.shovels = shovels
         self.graph = graph
@@ -27,6 +27,10 @@ class SimState:
         self.tiempos_espera = []
         self.tiempos_ciclo = []
         self.sim_clock_sec = 0.0
+        self.running = False
+        # Payload original usado para reconstruir esta sesión en /sim/reset
+        # (None para la sesión "default", que se recarga desde los JSON de data/)
+        self.source_payload = source_payload
 
     def node(self, node_id):
         return next(n for n in self.graph["nodos"] if n["id"] == node_id)
@@ -57,10 +61,14 @@ def assign_idle_trucks(state):
     if not idle_trucks:
         return
 
+    shovels_disponibles = [s for s in state.shovels if s.get("enabled", True)]
+    if not shovels_disponibles:
+        return
+
     hora_dia = time.localtime().tm_hour
     predictions = {}
     for t in idle_trucks:
-        for s in state.shovels:
+        for s in shovels_disponibles:
             ruta = find_route(state.graph, t["nodo_actual"], s["nodo"])
             features = {
                 "distancia_km": ruta["distancia_km"],
@@ -70,7 +78,7 @@ def assign_idle_trucks(state):
             }
             predictions[(t["id"], s["id"])] = predict_cycle_time(t["id"], s["id"], features)
 
-    asignaciones = assign_trucks(idle_trucks, state.shovels, predictions)
+    asignaciones = assign_trucks(idle_trucks, shovels_disponibles, predictions)
 
     for t in idle_trucks:
         pala_id = asignaciones.get(t["id"])
@@ -156,10 +164,23 @@ def advance_truck(truck, state, dt_seconds):
             truck["_fase"] = None
 
 
+def tick(state):
+    assign_idle_trucks(state)
+    for truck in state.trucks:
+        advance_truck(truck, state, TICK_SECONDS)
+    state.sim_clock_sec += TICK_SECONDS * state.speed_multiplier
+
+
 async def simulation_loop(state):
     while True:
-        assign_idle_trucks(state)
-        for truck in state.trucks:
-            advance_truck(truck, state, TICK_SECONDS)
-        state.sim_clock_sec += TICK_SECONDS * state.speed_multiplier
+        if state.running:
+            tick(state)
+        await asyncio.sleep(TICK_SECONDS)
+
+
+async def simulation_loop_all(sessions):
+    while True:
+        for state in list(sessions.values()):
+            if state.running:
+                tick(state)
         await asyncio.sleep(TICK_SECONDS)

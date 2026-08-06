@@ -7,10 +7,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from simulator import SimState, simulation_loop
+from simulator import SimState, simulation_loop_all
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -23,28 +23,220 @@ origins = ["*"] if _allowed_origins.strip() == "*" else [o.strip() for o in _all
 app = FastAPI()
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"])
 
-trucks = json.load(open(BASE_DIR / "data" / "trucks.json", encoding="utf-8"))
-shovels = json.load(open(BASE_DIR / "data" / "shovels.json", encoding="utf-8"))
-graph = json.load(open(BASE_DIR / "data" / "mine_graph.json", encoding="utf-8"))
-state = SimState(trucks, shovels, graph)
+
+def _load_json(name):
+    return json.load(open(BASE_DIR / "data" / name, encoding="utf-8"))
+
+
+def make_default_session():
+    trucks = _load_json("trucks.json")
+    shovels = _load_json("shovels.json")
+    graph = _load_json("mine_graph.json")
+    return SimState(trucks, shovels, graph)
+
+
+def build_custom_session(payload):
+    """Traduce el JSON del constructor al formato interno de SimState."""
+    graph = {
+        "nodos": [{"id": n["id"], "x": n["x"], "y": n["y"]} for n in payload["nodes"]],
+        "aristas": [],
+        "entrada": payload["dump_node"],
+    }
+    for e in payload["edges"]:
+        arista = {
+            "from": e["from"],
+            "to": e["to"],
+            "distancia_km": e["distancia_km"],
+            "bloqueado": e.get("bloqueado", False),
+        }
+        if e.get("cp"):
+            arista["cp"] = e["cp"]
+        graph["aristas"].append(dict(arista))
+        # las rutas se recorren en ambos sentidos
+        reversa = dict(arista)
+        reversa["from"], reversa["to"] = e["to"], e["from"]
+        graph["aristas"].append(reversa)
+
+    shovels = [
+        {
+            "id": s["id"],
+            "nodo": s["nodo_id"],
+            "capacidad_cola": s.get("capacidad_cola", 3),
+            "cola_actual": [],
+            "enabled": True,
+        }
+        for s in payload["shovels"]
+    ]
+
+    trucks = []
+    for i, t in enumerate(payload["trucks"], start=1):
+        nodo = next(n for n in payload["nodes"] if n["id"] == t["nodo_inicial"])
+        trucks.append(
+            {
+                "id": t.get("id") or f"T{i:02d}",
+                "tipo": t.get("tipo", "CAT797"),
+                "nodo_actual": t["nodo_inicial"],
+                "estado": "idle",
+                "pala_asignada": None,
+                "path": [],
+                "progreso_km": 0.0,
+                "x": nodo["x"],
+                "y": nodo["y"],
+            }
+        )
+
+    return SimState(trucks, shovels, graph, source_payload=payload)
+
+
+sessions: dict[str, SimState] = {"default": make_default_session()}
+
+
+def get_session(session: str) -> SimState:
+    state = sessions.get(session)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"session '{session}' not found")
+    return state
 
 
 @app.on_event("startup")
 async def startup():
-    asyncio.create_task(simulation_loop(state))
+    asyncio.create_task(simulation_loop_all(sessions))
 
 
 @app.get("/state")
-def get_state():
+def get_state(session: str = "default"):
+    state = get_session(session)
     return {"trucks": state.trucks, "shovels": state.shovels}
 
 
 @app.post("/speed/{multiplier}")
-def set_speed(multiplier: float):
+def set_speed(multiplier: float, session: str = "default"):
+    state = get_session(session)
     state.speed_multiplier = multiplier
     return {"ok": True}
 
 
+@app.post("/sim/speed/{multiplier}")
+def set_speed_alias(multiplier: float, session: str = "default"):
+    return set_speed(multiplier, session)
+
+
 @app.get("/metrics")
-def get_metrics():
-    return state.metricas
+def get_metrics(session: str = "default"):
+    return get_session(session).metricas
+
+
+@app.post("/sim/start")
+def sim_start(session: str = "default"):
+    get_session(session).running = True
+    return {"ok": True}
+
+
+@app.post("/sim/stop")
+def sim_stop(session: str = "default"):
+    get_session(session).running = False
+    return {"ok": True}
+
+
+@app.post("/sim/reset")
+def sim_reset(session: str = "default"):
+    get_session(session)  # 404 si no existe
+    if session == "default":
+        sessions["default"] = make_default_session()
+    else:
+        old = sessions[session]
+        if old.source_payload is None:
+            raise HTTPException(status_code=400, detail=f"session '{session}' has no source to reset from")
+        sessions[session] = build_custom_session(old.source_payload)
+    return {"ok": True}
+
+
+@app.get("/graph")
+def get_graph(session: str = "default"):
+    state = get_session(session)
+    return state.graph
+
+
+@app.post("/graph/road/toggle")
+def toggle_road(body: dict, session: str = "default"):
+    state = get_session(session)
+    a, b = body["from"], body["to"]
+    found = False
+    for e in state.graph["aristas"]:
+        if (e["from"] == a and e["to"] == b) or (e["from"] == b and e["to"] == a):
+            e["bloqueado"] = not e["bloqueado"]
+            found = True
+    if not found:
+        raise HTTPException(status_code=404, detail=f"edge {a}-{b} not found")
+    return {"ok": True}
+
+
+@app.post("/graph/shovel/{shovel_id}/toggle")
+def toggle_shovel(shovel_id: str, session: str = "default"):
+    state = get_session(session)
+    pala = next((s for s in state.shovels if s["id"] == shovel_id), None)
+    if pala is None:
+        raise HTTPException(status_code=404, detail=f"shovel {shovel_id} not found")
+
+    pala["enabled"] = not pala.get("enabled", True)
+
+    if not pala["enabled"]:
+        for t in state.trucks:
+            if t.get("pala_asignada") == shovel_id:
+                t["estado"] = "idle"
+                t["pala_asignada"] = None
+                t["path"] = []
+                t["_fase"] = None
+        pala["cola_actual"] = []
+
+    return {"ok": True, "enabled": pala["enabled"]}
+
+
+@app.post("/trucks/add")
+def add_truck(body: dict, session: str = "default"):
+    state = get_session(session)
+    nodo_id = body["nodo_inicial"]
+    nodo = next((n for n in state.graph["nodos"] if n["id"] == nodo_id), None)
+    if nodo is None:
+        raise HTTPException(status_code=404, detail=f"node {nodo_id} not found")
+
+    existing_ids = {t["id"] for t in state.trucks}
+    n = len(state.trucks) + 1
+    new_id = f"T{n:02d}"
+    while new_id in existing_ids:
+        n += 1
+        new_id = f"T{n:02d}"
+
+    truck = {
+        "id": new_id,
+        "tipo": body.get("tipo", "CAT797"),
+        "nodo_actual": nodo_id,
+        "estado": "idle",
+        "pala_asignada": None,
+        "path": [],
+        "progreso_km": 0.0,
+        "x": nodo["x"],
+        "y": nodo["y"],
+    }
+    state.trucks.append(truck)
+    return truck
+
+
+@app.post("/trucks/{truck_id}/remove")
+def remove_truck(truck_id: str, session: str = "default"):
+    state = get_session(session)
+    truck = next((t for t in state.trucks if t["id"] == truck_id), None)
+    if truck is None:
+        raise HTTPException(status_code=404, detail=f"truck {truck_id} not found")
+
+    state.trucks.remove(truck)
+    for s in state.shovels:
+        if truck_id in s["cola_actual"]:
+            s["cola_actual"].remove(truck_id)
+    return {"ok": True}
+
+
+@app.post("/custom/create")
+def custom_create(payload: dict):
+    sessions["custom"] = build_custom_session(payload)
+    return {"ok": True, "session": "custom"}
