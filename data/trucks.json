@@ -1,8 +1,8 @@
 [
   { "id": "T01", "tipo": "CAT797", "nodo_actual": "N0", "estado": "idle", "pala_asignada": null, "path": [], "progreso_km": 0.0, "x": 50, "y": 50 },
-  { "id": "T02", "tipo": "CAT785", "nodo_actual": "N5", "estado": "idle", "pala_asignada": null, "path": [], "progreso_km": 0.0, "x": 50, "y": 150 },
-  { "id": "T03", "tipo": "Komatsu930", "nodo_actual": "N10", "estado": "idle", "pala_asignada": null, "path": [], "progreso_km": 0.0, "x": 50, "y": 250 },
-  { "id": "T04", "tipo": "CAT797", "nodo_actual": "N15", "estado": "idle", "pala_asignada": null, "path": [], "progreso_km": 0.0, "x": 50, "y": 350 },
-  { "id": "T05", "tipo": "CAT785", "nodo_actual": "N9", "estado": "hauling", "pala_asignada": "P02", "path": ["N9"], "progreso_km": 0.0, "x": 570, "y": 150 },
-  { "id": "T06", "tipo": "Komatsu930", "nodo_actual": "N2", "estado": "idle", "pala_asignada": null, "path": [], "progreso_km": 0.0, "x": 310, "y": 50 }
+  { "id": "T02", "tipo": "CAT785", "nodo_actual": "N0", "estado": "idle", "pala_asignada": null, "path": [], "progreso_km": 0.0, "x": 50, "y": 50 },
+  { "id": "T03", "tipo": "Komatsu930", "nodo_actual": "N0", "estado": "idle", "pala_asignada": null, "path": [], "progreso_km": 0.0, "x": 50, "y": 50 },
+  { "id": "T04", "tipo": "CAT797", "nodo_actual": "N0", "estado": "idle", "pala_asignada": null, "path": [], "progreso_km": 0.0, "x": 50, "y": 50 },
+  { "id": "T05", "tipo": "CAT785", "nodo_actual": "N0", "estado": "idle", "pala_asignada": null, "path": [], "progreso_km": 0.0, "x": 50, "y": 50 },
+  { "id": "T06", "tipo": "Komatsu930", "nodo_actual": "N0", "estado": "idle", "pala_asignada": null, "path": [], "progreso_km": 0.0, "x": 50, "y": 50 }
 ]

@@ -47,10 +47,11 @@ def assign_trucks(trucks: list, shovels: list, predictions: dict) -> dict:
             sum(x[t["id"], s["id"]] for t in idle_trucks) <= max(capacidad_disponible, 0)
         )
 
-    # minimizar tiempo total predicho + penalización por cola existente,
+    # minimizar tiempo total predicho (la predicción ya incorpora la cola de
+    # cada pala como feature, no hace falta penalizarla de nuevo aquí),
     # castigando fuertemente dejar camiones sin asignar
     costo = solver.Sum(
-        x[t["id"], s["id"]] * (predictions.get((t["id"], s["id"]), 999) + len(s["cola_actual"]) * 2)
+        x[t["id"], s["id"]] * predictions.get((t["id"], s["id"]), 999)
         for t in idle_trucks
         for s in shovels
     ) + solver.Sum(
@@ -68,11 +69,14 @@ def assign_trucks(trucks: list, shovels: list, predictions: dict) -> dict:
 
 
 def assign_trucks_baseline(trucks: list, shovels: list, distancias: dict) -> dict:
-    """Estrategia tradicional (sin ML ni optimización global), para usar como
-    punto de comparación (baseline) frente a assign_trucks: cada camión idle
-    se manda, uno por uno en el orden en que llegan, a la pala disponible más
-    cercana en distancia de ruta — sin predecir tiempos de ciclo ni considerar
-    el impacto de esa decisión en los demás camiones.
+    """Despacho tradicional ("fixed dispatch", sin ML ni optimización global),
+    para usar como punto de comparación (baseline) frente a assign_trucks:
+    cada camión idle se manda a la pala más cercana en distancia de ruta,
+    sin mirar la cola ni el impacto de esa decisión en los demás camiones.
+    Es la práctica histórica en minas sin sistema de despacho dinámico, y su
+    falla conocida es justamente la que SmartMine corrige: los camiones se
+    amontonan en la pala más cercana al vertedero mientras las otras quedan
+    subutilizadas.
 
     Retorna { truck_id: shovel_id }.
     """
@@ -80,12 +84,8 @@ def assign_trucks_baseline(trucks: list, shovels: list, distancias: dict) -> dic
     if not idle_trucks or not shovels:
         return {}
 
-    ocupacion = {s["id"]: len(s["cola_actual"]) for s in shovels}
     asignaciones = {}
     for t in idle_trucks:
-        con_espacio = [s for s in shovels if ocupacion[s["id"]] < s["capacidad_cola"]]
-        candidatas = con_espacio or shovels
-        mejor = min(candidatas, key=lambda s: distancias.get((t["id"], s["id"]), float("inf")))
+        mejor = min(shovels, key=lambda s: distancias.get((t["id"], s["id"]), float("inf")))
         asignaciones[t["id"]] = mejor["id"]
-        ocupacion[mejor["id"]] += 1
     return asignaciones

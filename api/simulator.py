@@ -11,8 +11,11 @@ from optimization.pathfinding import find_route
 
 TICK_SECONDS = 1.0
 TRUCK_SPEED_KMH = 30
-LOADING_TIME_SEC = 8
-DUMPING_TIME_SEC = 5
+# Cargar un camión minero real toma varios minutos; ese tiempo es el que hace
+# que las colas en las palas tengan un costo real (y que optimizar la
+# asignación de la flota valga la pena frente a "mandar al más cercano").
+LOADING_TIME_SEC = 180
+DUMPING_TIME_SEC = 30
 HISTORIAL_MAX = 200
 
 
@@ -67,9 +70,6 @@ class SimState:
         # Payload original usado para reconstruir esta sesión en /sim/reset
         # (None para la sesión "default", que se recarga desde los JSON de data/)
         self.source_payload = source_payload
-        # (from, to) -> truck_id que actualmente recorre esa arista dirigida,
-        # para que dos camiones no viajen en la misma dirección de la misma ruta a la vez.
-        self.edge_locks = {}
         # Registro de eventos legibles para el panel de "Avisos" del frontend
         # (por qué se asignó un camión a una pala, recálculos de ruta, etc.).
         self.avisos = []
@@ -82,11 +82,6 @@ class SimState:
             if e["from"] == a and e["to"] == b:
                 return e["distancia_km"]
         return 1.0  # fallback
-
-    def release_lock(self, truck_id):
-        edge = next((e for e, owner in self.edge_locks.items() if owner == truck_id), None)
-        if edge is not None:
-            del self.edge_locks[edge]
 
     def shovel(self, shovel_id):
         return next(s for s in self.shovels if s["id"] == shovel_id)
@@ -107,6 +102,7 @@ class SimState:
             "utilizacion_pct": resumen_actual["utilizacion_pct"],
             "camiones_activos": sum(1 for t in self.trucks if t["estado"] != "idle"),
             "tiempo_ahorrado_min": round(self.tiempo_ahorrado_min, 1),
+            "speed_multiplier": self.speed_multiplier,
         }
 
 
@@ -129,14 +125,15 @@ def _explicar_asignacion(state, truck, pala_id, features_por_par, predictions):
     ahorro_min = 0.0
     if alternativas:
         mejor_alt = min(alternativas)
-        diff_min = round((mejor_alt - propio_ciclo) / 60, 1)
+        # las predicciones ya vienen en minutos (contrato de ml/predictor.py)
+        diff_min = round(mejor_alt - propio_ciclo, 1)
         if diff_min > 0:
             ahorro_min = diff_min
             razones.append(f"reduce el ciclo estimado en {diff_min} min frente a la siguiente mejor opción")
         else:
-            razones.append(f"tiempo de ciclo estimado: {round(propio_ciclo / 60, 1)} min")
+            razones.append(f"tiempo de ciclo estimado: {round(propio_ciclo, 1)} min")
     else:
-        razones.append(f"tiempo de ciclo estimado: {round(propio_ciclo / 60, 1)} min")
+        razones.append(f"tiempo de ciclo estimado: {round(propio_ciclo, 1)} min")
 
     cola = propia["cola_pala_actual"]
     if cola == 0:
@@ -251,20 +248,47 @@ def _arrive(truck, state):
     truck["path"] = []
 
     if truck.get("_fase", "ida") == "ida":
-        truck["estado"] = "loading"
-        truck["timer_restante"] = LOADING_TIME_SEC
-        espera = state.sim_clock_sec - truck.get("_espera_inicio", state.sim_clock_sec)
-        _push_historial(state.stats["tiempos_espera"], round(espera / 60, 3))
+        # Llegó a la pala: entra a la cola. La pala atiende de a UN camión a
+        # la vez (ver service_shovels), así que puede tocar esperar — ese es
+        # el costo real que la asignación inteligente intenta minimizar.
+        truck["estado"] = "queued"
+        truck["_espera_pala_inicio"] = state.sim_clock_sec
     else:
         truck["estado"] = "dumping"
         truck["timer_restante"] = DUMPING_TIME_SEC
+
+
+def service_shovels(state):
+    """Cada pala carga de a UN camión a la vez, en orden de llegada (FIFO).
+    Los demás quedan en estado "queued" esperando su turno — esa espera es la
+    métrica que diferencia a SmartMine (que reparte la flota para evitar colas)
+    del modo tradicional (que amontona camiones en la pala más cercana)."""
+    for s in state.shovels:
+        if not s.get("enabled", True):
+            continue
+        ocupada = any(
+            t["estado"] == "loading" and t.get("pala_asignada") == s["id"]
+            for t in state.trucks
+        )
+        if ocupada:
+            continue
+        en_espera = [
+            t for t in state.trucks
+            if t["estado"] == "queued" and t.get("pala_asignada") == s["id"]
+        ]
+        if not en_espera:
+            continue
+        siguiente = min(en_espera, key=lambda t: t.get("_espera_pala_inicio", 0.0))
+        siguiente["estado"] = "loading"
+        siguiente["timer_restante"] = LOADING_TIME_SEC
+        espera = state.sim_clock_sec - siguiente.get("_espera_pala_inicio", state.sim_clock_sec)
+        _push_historial(state.stats["tiempos_espera"], round(espera / 60, 3))
 
 
 def interrupt_truck(truck, state):
     """Detiene a un camión en plena ruta (p.ej. su pala fue deshabilitada) sin
     que su posición visual "salte": lo deja parado en el nodo de inicio de la
     arista que estaba cruzando, en vez de dejar nodo_actual desincronizado de x/y."""
-    state.release_lock(truck["id"])
     path = truck.get("path") or []
     if truck["estado"] == "hauling" and len(path) >= 2:
         idx, _, _ = _locate_segment(path, truck.get("progreso_km", 0.0), state)
@@ -330,79 +354,18 @@ def advance_truck(truck, state, dt_seconds):
     if truck["estado"] == "hauling":
         path = truck["path"]
         if len(path) < 2:
-            state.release_lock(truck["id"])
             _arrive(truck, state)
             return
 
-        # Con velocidades altas (5x/20x/etc.) un solo tick puede cruzar más de
-        # una arista, así que avanzamos arista por arista, verificando/tomando
-        # el candado de cada una en el camino (no solo el de la primera).
-        #
-        # EPS existe porque, en punto flotante, progreso puede terminar a una
-        # distancia sub-ULP del límite de la arista (p.ej. 0.49999999999999994
-        # en vez de 0.5). Cuando eso pasa, "idx" se avanza EXPLÍCITAMENTE
-        # (idx += 1) en vez de volver a ubicar el segmento con
-        # _locate_segment(path, progreso, ...): como esa función usa ">=", con
-        # progreso apoyado justo en el límite siempre re-encuentra el MISMO
-        # segmento anterior — un bucle sin salida, atrapado en un residuo de
-        # ~1e-16, que nunca termina y cuelga el event loop sin excepción.
-        # El límite de iteraciones del for es la red de seguridad final: un
-        # camión no puede cruzar más aristas que las que tiene su path.
-        EPS = 1e-9
-        remaining_km = TRUCK_SPEED_KMH * (dt_sim / 3600)
-        progreso = truck.get("progreso_km", 0.0)
-        idx, acumulado, tramo_km = _locate_segment(path, progreso, state)
-
-        def _avanzar_segmento():
-            nonlocal idx, acumulado, tramo_km
-            idx += 1
-            if idx > len(path) - 2:
-                idx = None
-            else:
-                acumulado = progreso
-                tramo_km = state.edge_distance(path[idx], path[idx + 1])
-
-        for _ in range(len(path) + 2):
-            if idx is None:
-                state.release_lock(truck["id"])
-                truck["progreso_km"] = progreso
-                _arrive(truck, state)
-                return
-
-            if remaining_km <= EPS:
-                break
-
-            edge = (path[idx], path[idx + 1])
-            espacio_en_arista = (acumulado + tramo_km) - progreso
-
-            if espacio_en_arista <= EPS:
-                # ya está en el límite de esta arista (residuo de punto
-                # flotante): saltar al siguiente segmento sin gastar
-                # presupuesto de este tick.
-                if state.edge_locks.get(edge) == truck["id"]:
-                    del state.edge_locks[edge]
-                progreso = acumulado + tramo_km
-                _avanzar_segmento()
-                continue
-
-            owner = state.edge_locks.get(edge)
-            if owner is not None and owner != truck["id"]:
-                # otro camión ya recorre esta arista en la misma dirección: esperar aquí
-                break
-            state.edge_locks[edge] = truck["id"]
-
-            avance = min(remaining_km, espacio_en_arista)
-            progreso += avance
-            remaining_km -= avance
-
-            if avance >= espacio_en_arista - EPS:
-                # cruzó por completo esta arista: soltarla y pasar a la próxima
-                del state.edge_locks[edge]
-                _avanzar_segmento()
-
+        # El camino es libre (los camiones pueden compartir arista; el
+        # frontend los abanica visualmente si se superponen), así que avanzar
+        # es solo sumar kilómetros y ubicar en qué arista quedó el camión.
+        # Con velocidades altas (5x/20x/etc.) un solo tick puede cruzar más
+        # de una arista; _locate_segment ya resuelve eso.
+        progreso = truck.get("progreso_km", 0.0) + TRUCK_SPEED_KMH * (dt_sim / 3600)
         truck["progreso_km"] = progreso
+        idx, acumulado, tramo_km = _locate_segment(path, progreso, state)
         if idx is None:
-            state.release_lock(truck["id"])
             _arrive(truck, state)
             return
 
@@ -442,11 +405,14 @@ def tick(state):
     assign_idle_trucks(state)
     for truck in state.trucks:
         advance_truck(truck, state, TICK_SECONDS)
+    service_shovels(state)
 
     dt_sim = TICK_SECONDS * state.speed_multiplier
     bucket = state.stats
     for truck in state.trucks:
-        if truck["estado"] == "idle":
+        # "queued" cuenta como espera: un camión parado en la cola de una
+        # pala no está produciendo, igual que uno idle.
+        if truck["estado"] in ("idle", "queued"):
             bucket["sec_esperando"] += dt_sim
         else:
             bucket["sec_trabajando"] += dt_sim

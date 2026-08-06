@@ -368,7 +368,6 @@ def _remove_truck_from_state(state: SimState, truck_id: str) -> bool:
     if truck is None:
         return False
     state.trucks.remove(truck)
-    state.release_lock(truck_id)
     for s in state.shovels:
         if truck_id in s["cola_actual"]:
             s["cola_actual"].remove(truck_id)
