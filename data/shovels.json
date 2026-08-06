@@ -1,0 +1,5 @@
+[
+  { "id": "P01", "nodo": "N4", "capacidad_cola": 3, "cola_actual": [] },
+  { "id": "P02", "nodo": "N9", "capacidad_cola": 3, "cola_actual": ["T05"] },
+  { "id": "P03", "nodo": "N19", "capacidad_cola": 2, "cola_actual": [] }
+]
