@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-from simulator import SimState, simulation_loop_all
+from simulator import SimState, interrupt_truck, simulation_loop_all
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / ".env")
@@ -182,11 +182,11 @@ def toggle_shovel(shovel_id: str, session: str = "default"):
 
     if not pala["enabled"]:
         for t in state.trucks:
-            if t.get("pala_asignada") == shovel_id:
-                t["estado"] = "idle"
-                t["pala_asignada"] = None
-                t["path"] = []
-                t["_fase"] = None
+            # los camiones que ya cargaron y van de vuelta al vertedero
+            # (fase "vuelta") terminan su viaje con normalidad; solo se
+            # interrumpen los que todavía iban hacia esta pala o cargando en ella.
+            if t.get("pala_asignada") == shovel_id and t.get("_fase") != "vuelta":
+                interrupt_truck(t, state)
         pala["cola_actual"] = []
 
     return {"ok": True, "enabled": pala["enabled"]}
@@ -230,6 +230,7 @@ def remove_truck(truck_id: str, session: str = "default"):
         raise HTTPException(status_code=404, detail=f"truck {truck_id} not found")
 
     state.trucks.remove(truck)
+    state.release_lock(truck_id)
     for s in state.shovels:
         if truck_id in s["cola_actual"]:
             s["cola_actual"].remove(truck_id)

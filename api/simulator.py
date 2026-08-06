@@ -31,6 +31,9 @@ class SimState:
         # Payload original usado para reconstruir esta sesión en /sim/reset
         # (None para la sesión "default", que se recarga desde los JSON de data/)
         self.source_payload = source_payload
+        # (from, to) -> truck_id que actualmente recorre esa arista dirigida,
+        # para que dos camiones no viajen en la misma dirección de la misma ruta a la vez.
+        self.edge_locks = {}
 
     def node(self, node_id):
         return next(n for n in self.graph["nodos"] if n["id"] == node_id)
@@ -40,6 +43,11 @@ class SimState:
             if e["from"] == a and e["to"] == b:
                 return e["distancia_km"]
         return 1.0  # fallback
+
+    def release_lock(self, truck_id):
+        edge = next((e for e, owner in self.edge_locks.items() if owner == truck_id), None)
+        if edge is not None:
+            del self.edge_locks[edge]
 
     def shovel(self, shovel_id):
         return next(s for s in self.shovels if s["id"] == shovel_id)
@@ -103,40 +111,111 @@ def _push_historial(lista, valor):
         del lista[0]
 
 
+def _locate_segment(path, progreso_km, state):
+    """Ubica en qué arista (path[i] -> path[i+1]) cae progreso_km.
+    Retorna (idx, acumulado, tramo_km) o (None, acumulado_total, None) si ya llegó al final."""
+    acumulado = 0.0
+    for i in range(len(path) - 1):
+        tramo_km = state.edge_distance(path[i], path[i + 1])
+        if acumulado + tramo_km >= progreso_km:
+            return i, acumulado, tramo_km
+        acumulado += tramo_km
+    return None, acumulado, None
+
+
+def _arrive(truck, state):
+    """El camión llegó al final de su path actual: transiciona de fase."""
+    destino = truck["path"][-1] if truck["path"] else truck["nodo_actual"]
+    truck["nodo_actual"] = destino
+    nodo = state.node(destino)
+    truck["x"], truck["y"] = nodo["x"], nodo["y"]
+    truck["progreso_km"] = 0.0
+    # limpiar el path recorrido: si no, queda un path viejo con progreso_km=0,
+    # lo que hace que el frontend renderice al camión de vuelta en path[0]
+    # (el nodo de origen) mientras carga/descarga, como si "teletransportara".
+    truck["path"] = []
+
+    if truck.get("_fase", "ida") == "ida":
+        truck["estado"] = "loading"
+        truck["timer_restante"] = LOADING_TIME_SEC
+        espera = state.sim_clock_sec - truck.get("_espera_inicio", state.sim_clock_sec)
+        _push_historial(state.tiempos_espera, round(espera / 60, 3))
+    else:
+        truck["estado"] = "dumping"
+        truck["timer_restante"] = DUMPING_TIME_SEC
+
+
+def interrupt_truck(truck, state):
+    """Detiene a un camión en plena ruta (p.ej. su pala fue deshabilitada) sin
+    que su posición visual "salte": lo deja parado en el nodo de inicio de la
+    arista que estaba cruzando, en vez de dejar nodo_actual desincronizado de x/y."""
+    state.release_lock(truck["id"])
+    path = truck.get("path") or []
+    if truck["estado"] == "hauling" and len(path) >= 2:
+        idx, _, _ = _locate_segment(path, truck.get("progreso_km", 0.0), state)
+        nodo_id = path[idx] if idx is not None else path[-1]
+        nodo = state.node(nodo_id)
+        truck["nodo_actual"] = nodo_id
+        truck["x"], truck["y"] = nodo["x"], nodo["y"]
+
+    truck["estado"] = "idle"
+    truck["pala_asignada"] = None
+    truck["path"] = []
+    truck["progreso_km"] = 0.0
+    truck["_fase"] = None
+
+
 def advance_truck(truck, state, dt_seconds):
     dt_sim = dt_seconds * state.speed_multiplier
 
     if truck["estado"] == "hauling":
-        dt_km = TRUCK_SPEED_KMH * (dt_sim / 3600)
-        truck["progreso_km"] = truck.get("progreso_km", 0) + dt_km
-
-        acumulado = 0.0
         path = truck["path"]
-        for i in range(len(path) - 1):
-            tramo_km = state.edge_distance(path[i], path[i + 1])
-            if acumulado + tramo_km >= truck["progreso_km"]:
-                n1, n2 = state.node(path[i]), state.node(path[i + 1])
-                frac = (truck["progreso_km"] - acumulado) / tramo_km if tramo_km > 0 else 1.0
-                truck["x"] = n1["x"] + (n2["x"] - n1["x"]) * frac
-                truck["y"] = n1["y"] + (n2["y"] - n1["y"]) * frac
+        if len(path) < 2:
+            state.release_lock(truck["id"])
+            _arrive(truck, state)
+            return
+
+        # Con velocidades altas (5x/20x) un solo tick puede cruzar más de una
+        # arista, así que avanzamos arista por arista, verificando/tomando el
+        # candado de cada una en el camino (no solo el de la primera).
+        remaining_km = TRUCK_SPEED_KMH * (dt_sim / 3600)
+        progreso = truck.get("progreso_km", 0.0)
+
+        while remaining_km > 1e-9:
+            idx, acumulado, tramo_km = _locate_segment(path, progreso, state)
+            if idx is None:
+                state.release_lock(truck["id"])
+                truck["progreso_km"] = progreso
+                _arrive(truck, state)
                 return
-            acumulado += tramo_km
 
-        # llegó al final del path
-        destino = path[-1]
-        truck["nodo_actual"] = destino
-        nodo = state.node(destino)
-        truck["x"], truck["y"] = nodo["x"], nodo["y"]
-        truck["progreso_km"] = 0.0
+            edge = (path[idx], path[idx + 1])
+            owner = state.edge_locks.get(edge)
+            if owner is not None and owner != truck["id"]:
+                # otro camión ya recorre esta arista en la misma dirección: esperar aquí
+                break
+            state.edge_locks[edge] = truck["id"]
 
-        if truck.get("_fase", "ida") == "ida":
-            truck["estado"] = "loading"
-            truck["timer_restante"] = LOADING_TIME_SEC
-            espera = state.sim_clock_sec - truck.get("_espera_inicio", state.sim_clock_sec)
-            _push_historial(state.tiempos_espera, round(espera / 60, 3))
-        else:
-            truck["estado"] = "dumping"
-            truck["timer_restante"] = DUMPING_TIME_SEC
+            espacio_en_arista = (acumulado + tramo_km) - progreso
+            avance = min(remaining_km, espacio_en_arista)
+            progreso += avance
+            remaining_km -= avance
+
+            if avance >= espacio_en_arista - 1e-9:
+                # cruzó por completo esta arista: soltarla y seguir con la próxima
+                del state.edge_locks[edge]
+
+        truck["progreso_km"] = progreso
+        idx, acumulado, tramo_km = _locate_segment(path, progreso, state)
+        if idx is None:
+            state.release_lock(truck["id"])
+            _arrive(truck, state)
+            return
+
+        n1, n2 = state.node(path[idx]), state.node(path[idx + 1])
+        frac = (progreso - acumulado) / tramo_km if tramo_km > 0 else 0.0
+        truck["x"] = n1["x"] + (n2["x"] - n1["x"]) * frac
+        truck["y"] = n1["y"] + (n2["y"] - n1["y"]) * frac
 
     elif truck["estado"] == "loading":
         truck["timer_restante"] = truck.get("timer_restante", LOADING_TIME_SEC) - dt_sim
