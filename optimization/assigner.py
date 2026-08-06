@@ -65,3 +65,27 @@ def assign_trucks(trucks: list, shovels: list, predictions: dict) -> dict:
             if x[t["id"], s["id"]].solution_value() > 0.5:
                 asignaciones[t["id"]] = s["id"]
     return asignaciones
+
+
+def assign_trucks_baseline(trucks: list, shovels: list, distancias: dict) -> dict:
+    """Estrategia tradicional (sin ML ni optimización global), para usar como
+    punto de comparación (baseline) frente a assign_trucks: cada camión idle
+    se manda, uno por uno en el orden en que llegan, a la pala disponible más
+    cercana en distancia de ruta — sin predecir tiempos de ciclo ni considerar
+    el impacto de esa decisión en los demás camiones.
+
+    Retorna { truck_id: shovel_id }.
+    """
+    idle_trucks = [t for t in trucks if t["estado"] == "idle"]
+    if not idle_trucks or not shovels:
+        return {}
+
+    ocupacion = {s["id"]: len(s["cola_actual"]) for s in shovels}
+    asignaciones = {}
+    for t in idle_trucks:
+        con_espacio = [s for s in shovels if ocupacion[s["id"]] < s["capacidad_cola"]]
+        candidatas = con_espacio or shovels
+        mejor = min(candidatas, key=lambda s: distancias.get((t["id"], s["id"]), float("inf")))
+        asignaciones[t["id"]] = mejor["id"]
+        ocupacion[mejor["id"]] += 1
+    return asignaciones

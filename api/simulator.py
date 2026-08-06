@@ -6,7 +6,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ml.predictor import predict_cycle_time
-from optimization.assigner import assign_trucks
+from optimization.assigner import assign_trucks, assign_trucks_baseline
 from optimization.pathfinding import find_route
 
 TICK_SECONDS = 1.0
@@ -16,21 +16,53 @@ DUMPING_TIME_SEC = 5
 HISTORIAL_MAX = 200
 
 
+def nuevo_stats_bucket():
+    """Acumuladores de métricas para un modo de asignación ('smartmine' o
+    'baseline'), para poder comparar uno contra el otro."""
+    return {
+        "tiempos_espera": [],
+        "tiempos_ciclo": [],
+        "ciclos_completados": 0,
+        "sec_trabajando": 0.0,
+        "sec_esperando": 0.0,
+    }
+
+
+def resumen_bucket(bucket):
+    if bucket["ciclos_completados"] == 0:
+        return None
+    espera_prom = sum(bucket["tiempos_espera"]) / len(bucket["tiempos_espera"]) if bucket["tiempos_espera"] else 0.0
+    ciclo_prom = sum(bucket["tiempos_ciclo"]) / len(bucket["tiempos_ciclo"]) if bucket["tiempos_ciclo"] else 0.0
+    total_sec = bucket["sec_trabajando"] + bucket["sec_esperando"]
+    utilizacion = round(100 * bucket["sec_trabajando"] / total_sec, 1) if total_sec > 0 else 0.0
+    return {
+        "tiempo_espera_promedio": round(espera_prom, 2),
+        "tiempo_ciclo_promedio": round(ciclo_prom, 2),
+        "ciclos_completados": bucket["ciclos_completados"],
+        "utilizacion_pct": utilizacion,
+    }
+
+
 class SimState:
-    def __init__(self, trucks, shovels, graph, source_payload=None):
+    def __init__(self, trucks, shovels, graph, source_payload=None, modo="smartmine"):
         self.trucks = trucks
         self.shovels = shovels
         self.graph = graph
         self.dump_node = graph.get("entrada", graph["nodos"][0]["id"])
         self.speed_multiplier = 1.0
-        self.ciclos_completados = 0
-        self.tiempos_espera = []
-        self.tiempos_ciclo = []
         self.sim_clock_sec = 0.0
         self.running = False
+        # Estrategia de asignación fija para toda la vida de esta sesión:
+        # "smartmine" (ML + OR-Tools) o "baseline" (pala más cercana, sin
+        # optimización). Cada sesión "visible" (default/custom) corre en
+        # paralelo con una sesión "sombra" en el otro modo (ver main.py),
+        # ambas avanzando al mismo tiempo, para poder comparar en vivo.
+        self.modo = modo
+        self.stats = nuevo_stats_bucket()
         # Minutos acumulados que la IA estima haber ahorrado al elegir, para
         # cada camión, la pala con menor tiempo de ciclo predicho en vez de
         # la siguiente mejor alternativa disponible en ese momento.
+        # Solo aplica al modo "smartmine".
         self.tiempo_ahorrado_min = 0.0
         # Payload original usado para reconstruir esta sesión en /sim/reset
         # (None para la sesión "default", que se recarga desde los JSON de data/)
@@ -61,12 +93,18 @@ class SimState:
 
     @property
     def metricas(self):
-        espera_prom = sum(self.tiempos_espera) / len(self.tiempos_espera) if self.tiempos_espera else 0.0
-        ciclo_prom = sum(self.tiempos_ciclo) / len(self.tiempos_ciclo) if self.tiempos_ciclo else 0.0
+        resumen_actual = resumen_bucket(self.stats) or {
+            "tiempo_espera_promedio": 0.0,
+            "tiempo_ciclo_promedio": 0.0,
+            "ciclos_completados": 0,
+            "utilizacion_pct": 0.0,
+        }
         return {
-            "tiempo_espera_promedio": round(espera_prom, 2),
-            "ciclos_completados": self.ciclos_completados,
-            "tiempo_ciclo_promedio": round(ciclo_prom, 2),
+            "modo": self.modo,
+            "tiempo_espera_promedio": resumen_actual["tiempo_espera_promedio"],
+            "ciclos_completados": resumen_actual["ciclos_completados"],
+            "tiempo_ciclo_promedio": resumen_actual["tiempo_ciclo_promedio"],
+            "utilizacion_pct": resumen_actual["utilizacion_pct"],
             "camiones_activos": sum(1 for t in self.trucks if t["estado"] != "idle"),
             "tiempo_ahorrado_min": round(self.tiempo_ahorrado_min, 1),
         }
@@ -136,7 +174,11 @@ def assign_idle_trucks(state):
             features_por_par[(t["id"], s["id"])] = features
             predictions[(t["id"], s["id"])] = predict_cycle_time(t["id"], s["id"], features)
 
-    asignaciones = assign_trucks(idle_trucks, shovels_disponibles, predictions)
+    if state.modo == "baseline":
+        distancias = {par: f["distancia_km"] for par, f in features_por_par.items()}
+        asignaciones = assign_trucks_baseline(idle_trucks, shovels_disponibles, distancias)
+    else:
+        asignaciones = assign_trucks(idle_trucks, shovels_disponibles, predictions)
 
     for t in idle_trucks:
         pala_id = asignaciones.get(t["id"])
@@ -154,11 +196,19 @@ def assign_idle_trucks(state):
         t["_espera_inicio"] = state.sim_clock_sec
         pala["cola_actual"].append(t["id"])
 
-        explicacion = _explicar_asignacion(state, t, pala_id, features_por_par, predictions)
-        if explicacion:
-            texto, ahorro_min = explicacion
-            state.tiempo_ahorrado_min += ahorro_min
-            _push_aviso(state, texto, tipo="asignacion")
+        if state.modo == "smartmine":
+            explicacion = _explicar_asignacion(state, t, pala_id, features_por_par, predictions)
+            if explicacion:
+                texto, ahorro_min = explicacion
+                state.tiempo_ahorrado_min += ahorro_min
+                _push_aviso(state, texto, tipo="asignacion")
+        else:
+            distancia = round(features_por_par[(t["id"], pala_id)]["distancia_km"], 2)
+            _push_aviso(
+                state,
+                f"Camión {t['id']} enviado a la pala {pala_id} (modo tradicional: pala más cercana, {distancia} km).",
+                tipo="asignacion",
+            )
 
 
 def _push_historial(lista, valor):
@@ -204,7 +254,7 @@ def _arrive(truck, state):
         truck["estado"] = "loading"
         truck["timer_restante"] = LOADING_TIME_SEC
         espera = state.sim_clock_sec - truck.get("_espera_inicio", state.sim_clock_sec)
-        _push_historial(state.tiempos_espera, round(espera / 60, 3))
+        _push_historial(state.stats["tiempos_espera"], round(espera / 60, 3))
     else:
         truck["estado"] = "dumping"
         truck["timer_restante"] = DUMPING_TIME_SEC
@@ -378,8 +428,9 @@ def advance_truck(truck, state, dt_seconds):
         truck["timer_restante"] = truck.get("timer_restante", DUMPING_TIME_SEC) - dt_sim
         if truck["timer_restante"] <= 0:
             ciclo = state.sim_clock_sec - truck.get("_ciclo_inicio", state.sim_clock_sec)
-            _push_historial(state.tiempos_ciclo, round(ciclo / 60, 3))
-            state.ciclos_completados += 1
+            bucket = state.stats
+            _push_historial(bucket["tiempos_ciclo"], round(ciclo / 60, 3))
+            bucket["ciclos_completados"] += 1
 
             truck["estado"] = "idle"
             truck["pala_asignada"] = None
@@ -391,7 +442,16 @@ def tick(state):
     assign_idle_trucks(state)
     for truck in state.trucks:
         advance_truck(truck, state, TICK_SECONDS)
-    state.sim_clock_sec += TICK_SECONDS * state.speed_multiplier
+
+    dt_sim = TICK_SECONDS * state.speed_multiplier
+    bucket = state.stats
+    for truck in state.trucks:
+        if truck["estado"] == "idle":
+            bucket["sec_esperando"] += dt_sim
+        else:
+            bucket["sec_trabajando"] += dt_sim
+
+    state.sim_clock_sec += dt_sim
 
 
 async def simulation_loop(state):
